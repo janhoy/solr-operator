@@ -33,14 +33,17 @@
 #   --root PATH  Specify different root folder than ~/.solr-operator-releases
 
 import argparse
+import contextlib
 import copy
 import fcntl
+import io
 import json
 import os
 import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -56,14 +59,17 @@ try:
     import yaml
     from ics import Calendar, Event
     from jinja2 import Environment, Undefined
+    from consolemenu import ConsoleMenu
+    from consolemenu.items import FunctionItem, SubmenuItem, ExitItem
 except:
     print("You lack some of the module dependencies to run this script.")
-    print("Please run 'pip3 install -r requirements.txt' and try again.")
+    print("Install them for %s with '%s -m pip install -r %s', and run the wizard again from the same directory."
+          % (sys.executable, sys.executable, os.path.join(os.path.dirname(os.path.realpath(__file__)), 'requirements.txt')))
+    print("If you are an agent, stop here and tell the release manager. Do not install anything, or set up another "
+          "Python, yourself.")
     sys.exit(1)
 
 import scriptutil
-from consolemenu import ConsoleMenu
-from consolemenu.items import FunctionItem, SubmenuItem, ExitItem
 from scriptutil import BranchType, Version, download, run
 
 editor = None
@@ -104,10 +110,7 @@ def expand_jinja(text, vars=None):
         'rc_folder': state.get_rc_folder(),
         'rc_branch': state.get_rc_branch(),
         'release_commit_title': state.get_release_commit_title(),
-        'base_branch': state.get_base_branch_name(),
         'release_branch': state.release_branch,
-        'stable_branch': state.get_stable_branch_name(),
-        'minor_branch': state.get_minor_branch_name(),
         'release_type': state.release_type,
         'is_feature_release': state.release_type in ['minor', 'major'],
         'release_version_major': state.release_version_major,
@@ -122,27 +125,36 @@ def expand_jinja(text, vars=None):
         'get_next_major_version': state.get_next_major_version(),
         'get_next_minor_version': state.get_next_minor_version(),
         'get_next_bugfix_version': state.get_next_bugfix_version(),
-        'current_git_rev': state.get_current_git_rev(),
         'keys_downloaded': keys_downloaded(),
         'editor': get_editor(),
         'rename_cmd': 'ren' if is_windows() else 'mv',
         'vote_close_72h': vote_close_72h_date().strftime("%Y-%m-%d %H:00 UTC"),
         'vote_close_72h_epoch': unix_time_millis(vote_close_72h_date()),
-        'vote_close_72h_holidays': vote_close_72h_holidays(),
         'solr_operator_news_file': state.get_solr_operator_news_file(),
         'load_lines': load_lines,
-        'latest_version': state.get_latest_version(),
-        'latest_lts_version': state.get_latest_lts_version(),
-        'main_version': state.get_main_version(),
-        'released_versions': state.get_released_versions(),
-        'released_versions_to_delete': state.get_released_versions_to_delete(),
         'home': os.path.expanduser("~")
     })
+    filled = replace_templates(text)
+
+    # These need git, the network or a calendar lookup, so only compute the ones the template uses
+    lazy_vars = {
+        'base_branch': state.get_base_branch_name,
+        'stable_branch': state.get_stable_branch_name,
+        'minor_branch': state.get_minor_branch_name,
+        'current_git_rev': state.get_current_git_rev,
+        'vote_close_72h_holidays': vote_close_72h_holidays,
+        'latest_version': state.get_latest_version,
+        'latest_lts_version': state.get_latest_lts_version,
+        'main_version': state.get_main_version,
+        'released_versions': state.get_released_versions,
+        'released_versions_to_delete': state.get_released_versions_to_delete,
+    }
+    for name, fn in lazy_vars.items():
+        if re.search(r'\b%s\b' % name, str(filled)):
+            global_vars[name] = fn()
     global_vars.update(state.get_todo_states())
     if vars:
         global_vars.update(vars)
-
-    filled = replace_templates(text)
 
     try:
         env = Environment(lstrip_blocks=True, keep_trailing_newline=False, trim_blocks=True,
@@ -367,18 +379,17 @@ class ReleaseState:
         self.previous_rcs = {}
         self.rc_number = 1
         self.start_date = unix_time_millis(datetime.now(timezone.utc))
+        self.last_updated = None
         self.script_branch = run("git rev-parse --abbrev-ref HEAD").strip()
         self.released_versions = None
         self.rc_commit_lookup_failed = None
         try:
             self.script_branch_type = scriptutil.find_branch_type()
         except:
-            print("WARNING: This script should (ideally) run from the release branch, not a feature branch (%s)" % self.script_branch)
             self.script_branch_type = 'feature'
         self.set_release_version(release_version)
 
     def set_release_version(self, version):
-        self.validate_release_version(self.script_branch_type, self.script_branch, version)
         self.release_version = version
         v = Version.parse(version)
         self.release_version_major = v.major
@@ -480,27 +491,51 @@ class ReleaseState:
                 latest_lts = ver
         return latest_lts
 
-    def validate_release_version(self, branch_type, branch, release_version):
-        ver = Version.parse(release_version)
-        # print("release_version=%s, ver=%s" % (release_version, ver))
-        if branch_type == BranchType.release:
-            if not branch.startswith('release-'):
-                sys.exit("Incompatible branch and branch_type")
-            if not ver.is_bugfix_release() and '.' in branch:
-                sys.exit("You can only release bugfix releases from an existing release branch")
-        elif branch_type == BranchType.stable:
-            if not branch.startswith('release-') and '.' not in branch:
-                sys.exit("Incompatible branch and branch_type")
-            if not ver.is_minor_release():
-                sys.exit("You can only release minor releases from an existing stable branch")
-        elif branch_type == BranchType.unstable:
-            if not branch == 'main':
-                sys.exit("Incompatible branch and branch_type")
-            if not (ver.is_major_release() or ver.is_minor_release()):
-                sys.exit("You can only release a new major or minor version from main branch")
-        if not getScriptVersion() == release_version:
-            print("WARNING: Expected release version %s when on branch %s, but got %s" % (
-                getScriptVersion(), branch, release_version))
+    def get_wizard_branch(self):
+        """The branch the wizard must run from: the release branch, or for a new major or minor version, the branch
+        it is cut from until that is done"""
+        if self.release_type == 'bugfix' or self.is_release_branch_cut():
+            return self.release_branch
+        return 'main' if self.release_type == 'major' else self.get_stable_branch_name()
+
+    def is_release_branch_cut(self):
+        create_minor_branch = self.get_todo_by_id('create_minor_branch')
+        if create_minor_branch and create_minor_branch.is_done():
+            return True
+        return run("git branch --all --list %s '*/%s'" % (self.release_branch, self.release_branch)).strip() != ''
+
+    def validate_branch(self):
+        # Each branch carries its own wizard, and only the right one may drive a release
+        wizard_branch = self.get_wizard_branch()
+        if self.script_branch == wizard_branch:
+            if not getScriptVersion() == self.release_version:
+                print("WARNING: Expected release version %s when on branch %s, but got %s" % (
+                    getScriptVersion(), self.script_branch, self.release_version))
+            return
+        cut = wizard_branch == self.release_branch and self.release_type != 'bugfix'
+        message = "Your checkout `%s` is on %s, but release %s runs from %s%s." % (
+            checkout_root(), self.script_branch, self.release_version, wizard_branch,
+            ", which has now been cut" if cut else "")
+        if os.environ.get('RELEASE_WIZARD_ANY_BRANCH'):
+            print("WARNING: %s Continuing because RELEASE_WIZARD_ANY_BRANCH is set." % message)
+            return
+        switch = switch_branch_commands(wizard_branch)
+        # A switch would carry local changes along into the wizard on the other branch
+        dirty = run("git status --porcelain").strip() != ''
+        if not agent_mode:
+            raise Exception("%s %s these commands, and start the wizard again:\n%s" % (
+                message, "Commit, stash or discard your local changes, then switch with" if dirty else "Switch with",
+                "\n".join(switch)))
+        block = ("\n\nShow the release manager this block verbatim:\n\n```sh\ncd %s\n%s\n```\n\n"
+                 "These only change the branch of their checkout, not the release clone the steps work in. With the "
+                 "release manager's approval, you run them, stop at the first that fails, and then run `agentic` again. "
+                 "Until then, do not look at the release from this branch, not even with `--dry-run`."
+                 % (checkout_root(), "\n".join(switch)))
+        if dirty:
+            raise Blocked(message + " It has uncommitted changes, which a switch would carry along. Ask the release "
+                                    "manager to commit, stash or discard them; do not do it yourself. Then ask them "
+                                    "about switching." + block)
+        raise NeedsConfirmation(message + " Ask the release manager whether to switch it." + block)
 
     def get_base_branch_name(self):
         v = Version.parse(self.release_version)
@@ -553,6 +588,7 @@ class ReleaseState:
             'script_version': self.script_version,
             'release_version': self.release_version,
             'start_date': self.start_date,
+            'last_updated': self.last_updated,
             'rc_number': self.rc_number,
             'script_branch': self.script_branch,
             'todos': tmp_todos,
@@ -567,12 +603,12 @@ class ReleaseState:
         assert dict['release_version'] == self.release_version
         if 'start_date' in dict:
             self.start_date = dict['start_date']
+        self.last_updated = dict.get('last_updated')
         if 'latest_version' in dict:
             self.latest_version = dict['latest_version']
         else:
             self.latest_version = None
         self.rc_number = dict['rc_number']
-        self.script_branch = dict['script_branch']
         self.previous_rcs = copy.deepcopy(dict['previous_rcs'])
         for todo_id in dict['todos']:
             if todo_id in self.todos:
@@ -594,9 +630,12 @@ class ReleaseState:
                     print("Failed to load state from %s: %s" % (state_file, e))
 
     def save(self):
-        print("Saving")
+        self.last_updated = unix_time_millis(datetime.now(timezone.utc))
+        if not agent_mode:
+            print("Saving")
         if not os.path.exists(os.path.join(self.config_path, self.release_version)):
-            print("Creating folder %s" % os.path.join(self.config_path, self.release_version))
+            if not agent_mode:
+                print("Creating folder %s" % os.path.join(self.config_path, self.release_version))
             os.makedirs(os.path.join(self.config_path, self.release_version))
 
         with open(os.path.join(self.config_path, self.release_version, 'state.yaml'), 'w') as fp:
@@ -643,7 +682,8 @@ class ReleaseState:
     def get_release_folder(self):
         folder = os.path.join(self.config_path, self.release_version)
         if not os.path.exists(folder):
-            print("Creating folder %s" % folder)
+            if not agent_mode:
+                print("Creating folder %s" % folder)
             os.makedirs(folder)
         return folder
 
@@ -782,7 +822,8 @@ class ReleaseState:
     def get_rc_folder(self):
         folder = os.path.join(self.get_release_folder(), "RC%d" % self.rc_number)
         if not os.path.exists(folder):
-            print("Creating folder %s" % folder)
+            if not agent_mode:
+                print("Creating folder %s" % folder)
             os.makedirs(folder)
         return folder
 
@@ -1177,6 +1218,9 @@ def ensure_list(o):
 
 
 def open_file(filename):
+    if agent_mode:
+        print("File: `%s`" % filename)
+        return
     print("Opening file %s" % filename)
     if platform.system().startswith("Win"):
         run("start %s" % filename)
@@ -1333,6 +1377,43 @@ def parse_config():
                         help='Do not execute any commands, but echo them instead. Display extra debug info')
     parser.add_argument('--init', action='store_true', default=False,
                         help='Re-initialize root and version')
+
+    # Flags may also be given after the subcommand; SUPPRESS keeps the subparser from resetting them
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--dry-run', dest='dry', action='store_true', default=argparse.SUPPRESS,
+                        help='Do not execute any commands, but echo them instead')
+    inputs = argparse.ArgumentParser(add_help=False)
+    inputs.add_argument('--input', action='append', default=[], metavar='NAME=VALUE',
+                        help='Answer a user input or hook prompt (repeatable)')
+    yes = argparse.ArgumentParser(add_help=False)
+    yes.add_argument('--yes', action='store_true', default=False,
+                     help="Answer 'yes' to the wizard's yes/no questions")
+    confirmed = argparse.ArgumentParser(add_help=False)
+    confirmed.add_argument('--confirmed', action='store_true', default=False,
+                           help='The release manager approved the outward-facing commands of this step')
+
+    sub = parser.add_subparsers(dest='command', metavar='<command>',
+                                title='agent commands (Markdown output; run "agentic" first)')
+    sub.add_parser('agentic', parents=[common], help='Print the guide for agents, with current status')
+    sub.add_parser('status', parents=[common], help='Show the checklist and the next actionable todo')
+    sub.add_parser('menu', parents=[common], help="The main menu, the release manager's options outside a step")
+    p = sub.add_parser('show', parents=[common], help='Show everything about one todo')
+    p.add_argument('todo')
+    p = sub.add_parser('run', parents=[common, inputs, yes, confirmed], help="Run a todo's hook and commands")
+    p.add_argument('todo')
+    p.add_argument('--from', dest='start', type=int, default=1, metavar='N',
+                   help='Resume at command N, skipping the hook and the commands before it')
+    p.add_argument('--only', type=int, metavar='N',
+                   help='Run only command N, for a todo whose commands are confirmed one at a time')
+    p = sub.add_parser('done', parents=[common, inputs], help='Mark a todo as done')
+    p.add_argument('todo')
+    p = sub.add_parser('undone', parents=[common], help="Clear a todo's state")
+    p.add_argument('todo')
+    p = sub.add_parser('init', parents=[common], help='Start, or switch to, a release')
+    p.add_argument('--version', required=True, help='Version to release, vX.Y.Z')
+    p.add_argument('--root', help='Release root folder (default: current root, or ~/.solr-operator-releases)')
+    p = sub.add_parser('rc', parents=[common, yes, confirmed], help='Manage release candidates')
+    p.add_argument('action', choices=['new'], help='new: abort the current RC and start the next')
     config = parser.parse_args()
 
     return config
@@ -1351,7 +1432,7 @@ def configure_pgp(gpg_todo):
     print("Based on your Apache ID we'll lookup your key online\n"
           "and through this complete the 'gpg' prerequisite task.\n")
     gpg_state = gpg_todo.get_state()
-    id = str(input("Please enter your Apache id: (ENTER=skip) "))
+    id = ask_input('apache_id', "Please enter your Apache id: (ENTER=skip)")
     if id.strip() == '':
         return False
     key_url = "https://home.apache.org/keys/committer/%s.asc" % id.strip()
@@ -1374,7 +1455,7 @@ def configure_pgp(gpg_todo):
             Could not find your GPG key from Apache servers.
             Please make sure you have registered your key ID in
             id.apache.org, see links for more info."""))
-        gpg_fingerprint = str(input("Enter your full key fingerprint manually (ENTER=skip): "))
+        gpg_fingerprint = ask_input('gpg_fingerprint', "Enter your full key fingerprint manually (ENTER=skip):")
 
         if gpg_fingerprint.strip() == '':
             return False
@@ -1482,13 +1563,631 @@ class CustomExitItem(ExitItem):
         return ""
 
 
+# Commands that publish outside the RM's machine; agent mode refuses to run them without --confirmed
+OUTWARD_PATTERNS = [
+    r'\bgit\b.*\bpush\b',
+    r'\bsvn\b.*\b(commit|ci|import|mkdir|rm|delete|remove|move|mv|copy|cp)\b',
+    r'(^|\s)--push\b',
+    r'\b(docker|helm)\s+push\b',
+    r'\bupload_\w+\.sh\b',
+    r'\bgh\s+(pr|release|issue)\b',
+]
+
+# Hooks that push to or delete from origin themselves, so OUTWARD_PATTERNS cannot see them
+OUTWARD_HOOKS = {
+    'push_rc_branch': 'pushes the RC branch to origin, which publishes the RC Docker image',
+    'delete_rc_branches': 'deletes the RC branches on origin, and with them the RC Docker images',
+}
+
+# Prompts asked by Python hooks rather than by !UserInput, so that 'show' can list them
+HOOK_INPUTS = {
+    'configure_pgp': [('apache_id', 'Your Apache id'),
+                      ('gpg_fingerprint', 'Full 40 character key fingerprint, only asked if not found at Apache')],
+}
+
+AGENT_STALE_DAYS = 30
+
+
+def agent_main(c):
+    global agent_mode, agent_yes, agent_inputs, dry_run
+    agent_mode = True
+    # Agents often pipe the output through head; exit quietly when the pipe closes
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    dry_run = c.dry
+    agent_yes = getattr(c, 'yes', False)
+    commands = {'agentic': cmd_agentic, 'status': cmd_status, 'menu': cmd_menu, 'show': cmd_show, 'run': cmd_run,
+                'done': cmd_done, 'undone': cmd_undone, 'init': cmd_init, 'rc': cmd_rc}
+    try:
+        agent_inputs = parse_inputs(getattr(c, 'input', []))
+        return commands[c.command](c) or 0
+    except AgentStop as e:
+        print_stop(e)
+        return e.exit_code
+
+
+def print_stop(e):
+    print("\n## ⛔ %s\n\n%s\n" % (e.heading, e.message))
+    for item in e.items:
+        print("- %s" % item)
+    print("\nExit code: %d" % e.exit_code)
+
+
+def parse_inputs(pairs):
+    res = {}
+    for pair in pairs:
+        if '=' not in pair:
+            raise AgentStop("`--input` takes NAME=VALUE, got `%s`." % pair)
+        k, v = pair.split('=', 1)
+        res[k.strip()] = v
+    return res
+
+
+def agent_setup(release_root, release_version, check_tools=False):
+    # The setup chatter is meant for the TUI; keep only its warnings
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            if check_tools:
+                check_prerequisites()
+            load_release(release_root, release_version)
+    finally:
+        for line in buf.getvalue().splitlines():
+            if 'WARN' in line.upper():
+                print("> %s" % line.strip())
+
+
+def agent_load(check_tools=False):
+    conf = load_rc()
+    if not conf or 'release_version' not in conf:
+        raise Blocked("No release is configured. Ask the release manager which version to release, "
+                      "then run `init --version vX.Y.Z`.")
+    agent_setup(conf['root'], conf['release_version'], check_tools)
+
+
+def require_todo(todo_id):
+    todo = state.get_todo_by_id(todo_id)
+    if not todo:
+        raise AgentStop("Unknown todo `%s`. Run `status` to list the todo ids." % todo_id)
+    if not todo.applies(state.release_type):
+        raise Blocked("Todo `%s` does not apply to a %s release." % (todo_id, state.release_type))
+    return todo
+
+
+def group_of(todo):
+    for g in state.todo_groups:
+        if todo in g.get_todos():
+            return g
+    return None
+
+
+def plain_title(todo):
+    return expand_jinja(todo.title, todo.get_vars_and_state())
+
+
+def applying_groups():
+    return [g for g in state.todo_groups if g.num_applies() > 0]
+
+
+def step_label(todo):
+    """The step's number, id and title, which an agent repeats verbatim to the release manager"""
+    g = group_of(todo)
+    todos = [t for t in g.get_todos() if t.applies(state.release_type)]
+    number = "%d.%d" % (applying_groups().index(g) + 1, todos.index(todo) + 1) if todo in todos else "-"
+    return "Step %s `%s`: %s" % (number, todo.id, plain_title(todo))
+
+
+def unmet_deps(todo):
+    unmet = []
+    g = group_of(todo)
+    for dep in ensure_list(todo.depends) + ensure_list(g.depends if g else None):
+        d = state.get_group_by_id(dep) or state.get_todo_by_id(dep)
+        if d is None or (isinstance(d, Todo) and not d.applies(state.release_type)):
+            continue
+        if not d.is_done():
+            unmet.append(dep)
+    return unmet
+
+
+def next_todo():
+    for g in state.todo_groups:
+        for t in g.get_todos():
+            if t.applies(state.release_type) and not t.is_done() and not unmet_deps(t):
+                return t
+    return None
+
+
+def outward_commands(todo, start=1, end=None):
+    # The hook runs before the commands, so only when starting at the first
+    hook = ["hook %s: %s" % (todo.function, OUTWARD_HOOKS[todo.function])] \
+        if todo.function in OUTWARD_HOOKS and start == 1 else []
+    cmds = todo.get_commands()
+    if not cmds:
+        return hook
+    return hook + [c.get_cmd() for c in ensure_list(cmds.commands)[start - 1:end]
+                   if is_outward(c)]
+
+
+def is_outward(cmd):
+    return any(re.search(p, cmd.get_cmd(), re.S) for p in OUTWARD_PATTERNS)
+
+
+def apply_inputs(todo):
+    missing = ["`%s`: %s" % (ui.name, ui.prompt) for ui in ensure_list(todo.user_input)
+               if ui.name not in agent_inputs and ui.name not in todo.state]
+    if missing:
+        raise NeedsInput("Ask the release manager for these values, then re-run with `--input NAME=VALUE` for each.",
+                         missing)
+    for ui in ensure_list(todo.user_input):
+        if ui.name in agent_inputs:
+            ui.run(todo.state)
+
+
+def fmt_time(millis):
+    return unix_to_datetime(millis).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def last_updated_millis():
+    if state.last_updated:
+        return state.last_updated
+    state_file = os.path.join(state.config_path, state.release_version, 'state.yaml')
+    if os.path.exists(state_file):
+        return int(os.path.getmtime(state_file) * 1000)
+    return None
+
+
+def age_days(millis):
+    return (datetime.now(timezone.utc) - unix_to_datetime(millis)).days
+
+
+def print_recorded(todo):
+    recorded = {k: v for k, v in todo.get_state().items() if k not in ['done', 'done_date']}
+    if recorded:
+        print("\n## Recorded values\n")
+        for k in recorded:
+            print("- `%s` = %s" % (k, recorded[k]))
+
+
+def print_next():
+    t = next_todo()
+    if t:
+        print("%s (group `%s`). Run `show %s` next." % (step_label(t), group_of(t).id, t.id))
+    elif state.is_released():
+        print("None, the release is announced and complete.")
+    else:
+        print("None, every remaining todo is blocked by a dependency.")
+
+
+def print_status(level=1, compact=False):
+    h = "#" * level
+    print("%s Solr Operator %s, RC%d\n" % (h, state.release_version, state.rc_number))
+    print("- Release type: %s" % state.release_type)
+    print("- Release folder: `%s`" % state.get_release_folder())
+    updated = last_updated_millis()
+    if updated:
+        print("- Last updated: %s (%d days ago)" % (fmt_time(updated), age_days(updated)))
+    if dry_run:
+        print("- Dry run: this call has `--dry-run`, so commands are echoed, not executed")
+    applying = applying_groups()
+    print("- Progress: %d/%d groups done" % (sum(1 for g in applying if g.is_done()), len(applying)))
+    print("\n%s# Next actionable todo\n" % h)
+    print_next()
+    print("\n%s# Checklist" % h)
+    current = next((g for g in applying if not g.is_done()), None)
+    if compact:
+        print("\nOnly the current group is listed in full. Run `status` for every todo.")
+    for g in applying:
+        summary = "%d. %s%s (`%s`, %d/%d)" % (applying.index(g) + 1, "✓ " if g.is_done() else "", g.title, g.id,
+                                              g.num_done(), g.num_applies())
+        if compact and g is not current:
+            print("- %s" % summary)
+            continue
+        print("\n%s## %s\n" % (h, summary))
+        for t in g.get_todos():
+            if not t.applies(state.release_type):
+                continue
+            line = "- [%s] %s" % ("x" if t.is_done() else " ", step_label(t))
+            unmet = unmet_deps(t)
+            if unmet and not t.is_done():
+                line += " (blocked by %s)" % ", ".join("`%s`" % d for d in unmet)
+            print(line)
+        if compact:
+            print()
+
+
+def cmd_agentic(c):
+    # Some agents only see the start of a long output, so the verdict goes first and the length is stated
+    y = yaml.load(open(os.path.join(script_path, "releaseWizard.yaml"), "r"), Loader=yaml.Loader)
+    buf = io.StringIO()
+    stop = None
+    with contextlib.redirect_stdout(buf):
+        try:
+            verdict = print_agentic_status()
+        except AgentStop as e:
+            stop = e
+            # Spelled out in full, as this output often reaches the agent through a pipe, without the exit code
+            verdict = "%s (exit code %d). %s See the end of this output for what to do." % (
+                e.heading.lower(), e.exit_code, re.split(r'(?<=\.)\s', e.message, maxsplit=1)[0])
+            print_stop(e)
+    guide = y['templates']['agentic'].rstrip().replace('@STATE@', state_file_path()).replace('@CHECKOUT@', checkout_root()).replace('@WIZARD@ <command>', wizard_command() + ' <command>' + (' --dry-run' if dry_run else ''))
+    body = "%s\n\n---\n\n# Current status\n\n%s" % (guide, buf.getvalue().strip())
+    header = ["**Working directory: `%s`.** It must be the directory the release manager started you in. If you "
+              "changed directory before running this, ignore everything below, go back to that directory, and run "
+              "`%s agentic` there." % (os.getcwd(), os.path.abspath(sys.argv[0])), "",
+              mode_line(), "", "**Verdict: %s**" % verdict, ""]
+    total = len(header) + 2 + len(body.splitlines())
+    print("\n".join(header))
+    print("This output is %d lines. Read all of it; if your tool shortened it, save it to a file and read that.\n"
+          % total)
+    print(body)
+    return stop.exit_code if stop else 0
+
+
+def state_file_path():
+    conf = load_rc() or {}
+    root = conf.get('root') or os.path.expanduser("~/.solr-operator-releases")
+    path = os.path.join(root, conf.get('release_version', '<version>'), 'state.yaml')
+    home = os.path.expanduser('~')
+    return "$HOME" + path[len(home):] if path.startswith(home + os.sep) else path
+
+
+def mode_line():
+    if dry_run:
+        return ("**Mode: dry run**, because the release manager started you with `--dry-run`. Pass `--dry-run` on "
+                "every call, so that commands are echoed instead of run. Do not ask about it.")
+    return ("**Mode: real release.** Commands run for real and publish. The release manager chose this when starting "
+            "you, so do not ask about a dry run.")
+
+
+def print_agentic_status():
+    conf = load_rc()
+    if not conf or 'release_version' not in conf:
+        return "no release is configured. Ask the release manager which version to release."
+    agent_setup(conf['root'], conf['release_version'])
+    updated = last_updated_millis()
+    if state.is_released():
+        verdict = "release %s is complete. Ask the release manager which version to release next." % state.release_version
+    elif updated is None:
+        verdict = "release %s is configured but not started. Confirm the version with the release manager." % state.release_version
+    elif age_days(updated) > AGENT_STALE_DAYS:
+        verdict = ("release %s was last updated %d days ago and looks abandoned. Ask the release manager whether to "
+                   "resume it or start a new release." % (state.release_version, age_days(updated)))
+    else:
+        verdict = "release %s is in progress. Summarize it for the release manager and continue." % state.release_version
+    print_status(level=2, compact=True)
+    return verdict
+
+
+def cmd_status(c):
+    agent_load()
+    print_status()
+
+
+def todo_questions(todo, after_command=None):
+    """The questions the interactive wizard asks for a todo, in its order, as (question, [(answer, action)])"""
+    run_cmd = "`run %s`" % todo.id
+    questions = []
+    if todo.is_done():
+        return [("Mark task '%s' as completed? (y/n)" % plain_title(todo),
+                 [("y", "nothing, it stays done"), ("n", "`undone %s`" % todo.id)])]
+    cmds = todo.get_commands()
+    commands = ensure_list(cmds.commands) if cmds else []
+    runs = cmds and cmds.enable_execute is not False
+    per_command = runs and len(commands) > 1 and cmds.confirm_each_command is not False
+    if after_command is None:
+        prompts = HOOK_INPUTS.get(todo.function, []) + [(ui.name, ui.prompt) for ui in ensure_list(todo.user_input)]
+        for name, prompt in prompts:
+            if name not in todo.state:
+                questions.append(("%s :" % prompt, [("the value", "pass `--input %s=<value>` to `run` or `done`" % name)]))
+        if runs:
+            questions.append(("Do you want me to run these commands now? (y/n)",
+                              [("y", "go on to the next question" if per_command else
+                                "%s%s, which this answer approves" % (run_cmd, flags_for(commands)))
+                               , ("n", "skip to the last question")]))
+            for f in ensure_list(cmds.get_remove_files()) if cmds.remove_files else []:
+                path = os.path.join(cmds.get_root_folder(), f)
+                if os.path.exists(path):
+                    questions.append(("%s %s already exists. Shall I remove it now? (y/n)" % (
+                        "File" if os.path.isfile(path) else "Folder", path),
+                        [("y", "add `--yes` to the `run` of the first command"),
+                         ("n", "do not run the commands, as they need it gone; skip to the last question")]))
+    if per_command:
+        root = cmds.get_root_folder()
+        for index, cmd in enumerate(commands, 1):
+            if after_command is not None and index <= after_command:
+                continue
+            cwd = os.path.join(root, cmd.cwd) if cmd.cwd else root
+            questions.append(("Shall I run '%s' in folder '%s' (y/n)" % (cmd.get_cmd(), cwd),
+                              [("y", "`run %s --only %d%s`, which this answer approves" % (
+                                  todo.id, index, " --confirmed" if is_outward(cmd) else "")),
+                               ("n", "skip it and go on to the next question")]))
+    questions.append(mark_done_question(todo))
+    return questions
+
+
+def flags_for(commands):
+    return " --confirmed" if any(is_outward(cmd) for cmd in commands) else ""
+
+
+def mark_done_question(todo):
+    return ("Mark task '%s' as completed? (y/n)" % plain_title(todo),
+            [("y", "`done %s`, with any `--input` values" % todo.id), ("n", "leave it not done")])
+
+
+def print_questions(todo, questions):
+    print("\n## Ask the release manager\n")
+    print("Ask these one at a time, in this order, as the interactive wizard does. End your message with the "
+          "question word for word, and nothing after it. Then do what the answer says:\n")
+    for number, (question, answers) in enumerate(questions, 1):
+        print("%d. `%s`" % (number, question))
+        for answer, action in answers:
+            print("   - %s: %s" % (answer, action))
+
+
+def print_menu_reminder(next_id):
+    print("\n## Next\n")
+    print("Go straight on to `show %s`, without asking. As this step is complete, put this line under that step's "
+          "first question, word for word, so the release manager can also answer `M` for the main menu, which is "
+          "`menu`, or `E` to exit:\n\n`M) Main menu  E) Exit`" % next_id)
+
+
+def cmd_menu(c):
+    agent_load()
+    print("# Main menu: release %s, RC%d\n" % (state.release_version, state.rc_number))
+    print("Show the release manager this menu verbatim, as the last thing in your message:\n")
+    t = next_todo()
+    options = []
+    if t:
+        options.append(("C", "Continue with %s" % step_label(t).replace('`', ''), "`show %s`" % t.id))
+    options += [
+        ("L", "List all steps", "`status`"),
+        ("S", "Show a step", "ask which step, then `show <todo>`"),
+        ("R", "Start RC%d, which aborts RC%d" % (state.rc_number + 1, state.rc_number),
+         "`rc new`, and ask the questions it stops with"),
+        ("V", "Start the release of a different version", "ask for the version, then `init --version vX.Y.Z`"),
+        ("E", "Exit", "stop, and tell the release manager that `agentic` resumes the release"),
+    ]
+    print("```")
+    for key, label, _ in options:
+        print("%s) %s" % (key, label))
+    print("```\n")
+    print("Then do what the answer says:\n")
+    for key, _, action in options:
+        print("- %s: %s" % (key, action))
+    print("\nClearing the RC or all release state is only in the interactive wizard, `%s` without arguments." %
+          wizard_command())
+
+
+def cmd_show(c):
+    agent_load()
+    todo = require_todo(c.todo)
+    g = group_of(todo)
+    print("# %s\n" % step_label(todo))
+    print("- Group: `%s` (%s)" % (g.id, g.title))
+    print("- Status: %s" % ("done %s" % fmt_time(todo.state['done_date']) if todo.is_done() else "not done"))
+    unmet = unmet_deps(todo)
+    if unmet:
+        print("- Blocked by: %s" % ", ".join("`%s`" % d for d in unmet))
+    desc = todo.get_description()
+    if desc:
+        print("\n## Description\n\n%s" % desc.strip())
+    inputs = [(ui.name, ui.prompt) for ui in ensure_list(todo.user_input)] + HOOK_INPUTS.get(todo.function, [])
+    if inputs:
+        print("\n## Inputs\n")
+        for name, prompt in inputs:
+            recorded = " (recorded: %s)" % todo.state[name] if name in todo.state else ""
+            print("- `%s`: %s%s" % (name, prompt, recorded))
+    if todo.function:
+        print("\n## Hook\n\n`run` calls `%s`." % todo.function)
+        if todo.function in OUTWARD_HOOKS:
+            print("It %s, so `run` needs `--confirmed`." % OUTWARD_HOOKS[todo.function])
+    cmds = todo.get_commands()
+    if cmds:
+        print("\n## Commands\n")
+        if cmds.commands_text:
+            print("%s\n" % cmds.get_commands_text().strip())
+        commands = ensure_list(cmds.commands)
+        print("Show the release manager this block verbatim:\n")
+        print("```sh")
+        for key in cmds.env or {}:
+            print("export %s=%s" % (key, cmds.jinjaify(cmds.env[key])))
+        print(abbreviate_homedir("cd %s" % cmds.get_root_folder()))
+        for cmd in commands:
+            for line in cmd.display_cmd():
+                print(line)
+        print("```")
+        if cmds.run_text and cmds.enable_execute is not False:
+            print("\n%s" % cmds.get_run_text().strip())
+        if len(commands) > 1:
+            # Numbered outside the block, which the release manager sees as is
+            print("\nFor `run --from N`, the commands are numbered:\n")
+            for index, cmd in enumerate(commands, 1):
+                cmd_lines = cmd.get_cmd().strip().splitlines()
+                print("%d. `%s`%s" % (index, cmd_lines[0].strip(), " ..." if len(cmd_lines) > 1 else ""))
+        outward = outward_commands(todo)
+        if outward:
+            print("\nOutward-facing, so `run` needs `--confirmed`:\n")
+            for o in outward:
+                print("- `%s`" % o)
+        if cmds.enable_execute is False:
+            print("\nThe wizard does not run these; the release manager runs them.")
+    if todo.links:
+        print("\n## Links\n")
+        for link in todo.links:
+            print("- %s" % expand_jinja(link, todo.get_vars_and_state()))
+    post = todo.get_post_description()
+    if post:
+        print("\n## After running\n\n%s" % post.strip())
+    print_recorded(todo)
+    if unmet:
+        print("\nThis step depends on %s. Complete that first." % ", ".join("`%s`" % d for d in unmet))
+        return
+    print_questions(todo, todo_questions(todo))
+
+
+def cmd_run(c):
+    agent_load(check_tools=True)
+    todo = require_todo(c.todo)
+    if todo.is_done():
+        raise Blocked("`%s` is already done. Run `undone %s` first to run it again." % (todo.id, todo.id))
+    unmet = unmet_deps(todo)
+    if unmet:
+        raise Blocked("`%s` depends on todos that are not done yet." % todo.id, ["`%s`" % d for d in unmet])
+    cmds = todo.get_commands()
+    count = len(ensure_list(cmds.commands)) if cmds else 0
+    end = None
+    if c.only:
+        if not 1 <= c.only <= count:
+            raise AgentStop("`--only` must be between 1 and %d for `%s`." % (count, todo.id))
+        c.start = end = c.only
+    if c.start != 1 and not 1 <= c.start <= count:
+        raise AgentStop("`--from` must be between 1 and %d for `%s`." % (count, todo.id))
+    outward = outward_commands(todo, c.start, end)
+    if outward and not c.confirmed:
+        raise NeedsConfirmation("These commands publish outside this machine and cannot be undone. Show them to the "
+                                "release manager, and re-run with `--confirmed` only after they approve this step.",
+                                ["`%s`" % o for o in outward])
+    apply_inputs(todo)
+    print("# Running %s\n" % step_label(todo))
+    if dry_run:
+        print("Dry run: commands are echoed, not executed.\n")
+    if todo.function and c.start == 1:
+        print("## Hook `%s`\n" % todo.function)
+        if not eval(todo.function)(todo):
+            raise Failed("Hook `%s` did not complete, see its output above." % todo.function)
+    success = True
+    if cmds:
+        print("\n## Commands\n")
+        if end:
+            print("Running only command %d of %d.\n" % (end, count))
+        elif c.start > 1:
+            print("Resuming at command %d of %d.\n" % (c.start, count))
+        if not cmds.logs_prefix:
+            cmds.logs_prefix = todo.id
+        success = cmds.run(start=c.start, end=end)
+    state.save()
+    if success is False:
+        resume = ""
+        if end:
+            resume = " Once it is fixed, run it again with `run %s --only %d`." % (todo.id, end)
+        elif cmds.failed_index and count > 1:
+            resume = (" Command [%d] of %d failed; commands before it succeeded. Once it is fixed, "
+                      "resume with `run %s --from %d`, unless the fix means starting over."
+                      % (cmds.failed_index, count, todo.id, cmds.failed_index))
+        raise Failed("A command failed.%s Read the log tail above; full logs are under `%s`."
+                     % (resume, os.path.join(state.get_rc_folder(), 'logs')))
+    if end and end < count:
+        print_questions(todo, todo_questions(todo, after_command=end))
+        return
+    post = todo.get_post_description()
+    if post:
+        print("\n## After running\n\n%s" % post.strip())
+    print_recorded(todo)
+    print_questions(todo, [mark_done_question(todo)])
+
+
+def cmd_done(c):
+    agent_load()
+    todo = require_todo(c.todo)
+    if not todo.is_done():
+        unmet = unmet_deps(todo)
+        if unmet:
+            raise Blocked("`%s` depends on todos that are not done yet." % todo.id, ["`%s`" % d for d in unmet])
+        apply_inputs(todo)
+        todo.set_done(True)
+        state.save()
+    print("# ✓ %s" % step_label(todo))
+    print_recorded(todo)
+    print("\n## Next actionable todo\n")
+    print_next()
+    t = next_todo()
+    if t and t is not todo:
+        print_menu_reminder(t.id)
+
+
+def cmd_undone(c):
+    agent_load()
+    todo = require_todo(c.todo)
+    todo.set_done(False)
+    state.save()
+    print("# `%s` is not done, its recorded values are cleared" % todo.id)
+
+
+def cmd_init(c):
+    try:
+        version = str(Version.parse(c.version))
+    except Exception:
+        raise AgentStop("Not a valid version `%s`, expected vX.Y.Z." % c.version)
+    conf = load_rc() or {}
+    root = os.path.abspath(os.path.expanduser(c.root or conf.get('root') or "~/.solr-operator-releases"))
+    if os.path.exists(root) and (not os.path.isdir(root) or not os.access(root, os.W_OK)):
+        raise AgentStop("Root `%s` exists but is not a writable directory." % root)
+    os.makedirs(root, exist_ok=True)
+    store_rc(root, version)
+    agent_setup(root, version, check_tools=True)
+    state.save()
+    print_status()
+
+
+def cmd_rc(c):
+    agent_load()
+    import_svn = state.get_todo_by_id('import_svn')
+    if import_svn and import_svn.is_done() and not c.confirmed:
+        raise NeedsConfirmation("RC%d was uploaded to the Apache dist svn area, and starting a new RC deletes it there. "
+                                "Ask the release manager, and re-run with `--confirmed` if they approve." % state.rc_number)
+    rc_branches = state.get_remote_rc_branches() if not c.confirmed else None
+    if rc_branches and state.rc_number in rc_branches:
+        raise NeedsConfirmation("The RC branch %s is on origin, and starting a new RC deletes it there, and with it the "
+                                "RC Docker image %s. Ask the release manager, and re-run with `--confirmed` if they "
+                                "approve." % (state.get_rc_branch(), get_rc_docker_image(state.rc_number)))
+    if not c.yes:
+        build_rc = state.get_todo_by_id('build_rc')
+        reset = " It also runs `git reset --hard HEAD^` in the release checkout to drop the release commit." \
+            if build_rc and build_rc.is_done() else ""
+        raise NeedsConfirmation("This aborts RC%d.%s Ask the release manager, and re-run with `--yes` if they agree."
+                                % (state.rc_number, reset))
+    state.new_rc()
+    print("# Started RC%d\n" % state.rc_number)
+    print_next()
+
+
+def apache_remote():
+    for line in run("git remote -v").splitlines():
+        name, url = line.split()[:2]
+        if re.search(r'(apache/solr-operator|asf/solr-operator)(\.git)?/?$', url):
+            return name
+    return None
+
+
+def switch_branch_commands(branch):
+    remote = apache_remote() or '<apache-remote>'
+    has_local = run("git branch --list %s" % branch).strip() != ''
+    return ["git fetch %s" % remote,
+            "git switch %s" % branch if has_local else "git switch -c %s --track %s/%s" % (branch, remote, branch),
+            "git merge --ff-only %s/%s" % (remote, branch)]
+
+
+def load_release(release_root, release_version):
+    global state
+    global templates
+    y = yaml.load(open(os.path.join(script_path, "releaseWizard.yaml"), "r"), Loader=yaml.Loader)
+    templates = y.get('templates')
+    todo_list = y.get('groups')
+    state = ReleaseState(release_root, release_version, getScriptVersion())
+    state.init_todos(bootstrap_todos(todo_list))
+    state.load()
+    state.validate_branch()
+
+
 def main():
     global state
     global dry_run
     global templates
 
-    print("Solr Operator releaseWizard %s" % getScriptVersion())
     c = parse_config()
+    check_checkout()
+    if c.command:
+        sys.exit(agent_main(c))
+    print("Solr Operator releaseWizard %s" % getScriptVersion())
 
     try:
         ConsoleMenu(clear_screen=True)
@@ -1530,12 +2229,7 @@ def main():
     check_prerequisites()
 
     try:
-        y = yaml.load(open(os.path.join(script_path, "releaseWizard.yaml"), "r"), Loader=yaml.Loader)
-        templates = y.get('templates')
-        todo_list = y.get('groups')
-        state = ReleaseState(release_root, release_version, getScriptVersion())
-        state.init_todos(bootstrap_todos(todo_list))
-        state.load()
+        load_release(release_root, release_version)
     except Exception as e:
         sys.exit("Failed initializing. %s" % e)
 
@@ -1579,9 +2273,73 @@ current_git_root = os.path.abspath(
 
 dry_run = False
 
+# Agent mode: set when the wizard is driven through subcommands instead of the menus
+agent_mode = False
+agent_yes = False
+agent_inputs = {}
+
+
+class AgentStop(Exception):
+    exit_code = 1
+    heading = "Error"
+
+    def __init__(self, message, items=None):
+        super().__init__(message)
+        self.message = message
+        self.items = items or []
+
+
+class Blocked(AgentStop):
+    exit_code = 3
+    heading = "Blocked"
+
+
+class NeedsInput(AgentStop):
+    exit_code = 4
+    heading = "Needs input"
+
+
+class NeedsConfirmation(AgentStop):
+    exit_code = 5
+    heading = "Needs confirmation"
+
+
+class Failed(AgentStop):
+    exit_code = 6
+    heading = "Failed"
+
+
+def ask_input(name, prompt):
+    if agent_mode:
+        if name in agent_inputs:
+            return agent_inputs[name]
+        raise NeedsInput("Ask the release manager, then re-run with `--input %s=<value>`." % name,
+                         ["`%s`: %s" % (name, prompt)])
+    return str(input("%s " % prompt))
+
 major_minor = ['major', 'minor']
 script_path = os.path.dirname(os.path.realpath(__file__))
-os.chdir(script_path)
+
+
+def checkout_root():
+    """The checkout the wizard was started in, which the release is made from"""
+    return subprocess.run("git rev-parse --show-toplevel", shell=True, capture_output=True, text=True).stdout.strip()
+
+
+def check_checkout():
+    top = checkout_root()
+    if not top or not os.path.exists(os.path.join(top, 'version', 'version.go')):
+        # On stdout, which may be piped into an agent
+        print("Start the release wizard from the root of a Solr Operator checkout, on the branch of the release.")
+        sys.exit(1)
+
+
+def wizard_command():
+    """The wizard as it was invoked, with the interpreter if it is not the one the script would pick itself"""
+    default_python = shutil.which('python3')
+    if default_python and os.path.realpath(default_python) == os.path.realpath(sys.executable):
+        return sys.argv[0]
+    return "%s %s" % (sys.executable, sys.argv[0])
 
 
 def git_checkout_folder():
@@ -1617,15 +2375,23 @@ def run_with_log_tail(command, cwd, logfile=None, tail_lines=10, tee=False, live
         if not os.path.exists(logdir):
             os.makedirs(logdir)
         fh = open(logfile, 'w')
+    if agent_mode:
+        print("```")
     rc = run_follow(command, cwd, fh=fh, tee=tee, live=live, shell=shell, env=env)
     if logfile:
         fh.close()
         if not tee and tail_lines and tail_lines > 0:
             tail_file(logfile, tail_lines)
+    if agent_mode:
+        print("```")
     return rc
 
 
 def ask_yes_no(text):
+    if agent_mode:
+        if agent_yes:
+            return True
+        raise NeedsConfirmation("The wizard asks: %s\n\nAsk the release manager, and re-run with `--yes` if they agree." % text)
     answer = None
     while answer not in ['y', 'n']:
         answer = str(input("\nQ: %s (y/n): " % text))
@@ -1643,6 +2409,8 @@ def abbreviate_line(line, width):
 
 
 def print_line_cr(line, linenum, stdout=True, tee=False):
+    if agent_mode:
+        return
     if not tee:
         if not stdout:
             print("[line %s] %s" % (linenum, abbreviate_line(line, 80)), end='\r')
@@ -1720,7 +2488,8 @@ def run_follow(command, cwd=None, fh=sys.stdout, tee=False, live=False, shell=No
             # if no output then sleep a bit before checking again
             time.sleep(0.1)
 
-    print(" " * 80)
+    if not agent_mode:
+        print(" " * 80)
     rc = process.poll()
     if len(errlines) > 0:
         for line in errlines:
@@ -1763,11 +2532,14 @@ class Commands(SecretYamlObject):
         fields = loader.construct_mapping(node, deep = True)
         return Commands(**fields)
 
-    def run(self):
+    def run(self, start=1, end=None):
         root = self.get_root_folder()
+        self.failed_index = None
 
         if self.commands_text:
             print(self.get_commands_text())
+        if agent_mode:
+            print("```sh")
         if self.env:
             for key in self.env:
                 val = self.jinjaify(self.env[key])
@@ -1781,19 +2553,21 @@ class Commands(SecretYamlObject):
         for cmd in commands:
             for line in cmd.display_cmd():
                 print("  %s" % line)
+        if agent_mode:
+            print("```")
         print()
         if not self.enable_execute is False:
             if self.run_text:
                 print("\n%s\n" % self.get_run_text())
-            if len(commands) > 1:
+            if len(commands) > 1 and not agent_mode:
                 if not self.confirm_each_command is False:
                     print("You will get prompted before running each individual command.")
                 else:
                     print(
                         "You will not be prompted for each command but will see the output of each. If one command fails the execution will stop.")
             success = True
-            if ask_yes_no("Do you want me to run these commands now?"):
-                if self.remove_files:
+            if agent_mode or ask_yes_no("Do you want me to run these commands now?"):
+                if self.remove_files and start == 1:
                     for _f in ensure_list(self.get_remove_files()):
                         f = os.path.join(root, _f)
                         if os.path.exists(f):
@@ -1807,6 +2581,10 @@ class Commands(SecretYamlObject):
                 log_folder = self.logs_prefix if len(commands) > 1 else None
                 for cmd in commands:
                     index += 1
+                    if index < start:
+                        continue
+                    if end and index > end:
+                        break
                     if len(commands) > 1:
                         log_prefix = "%02d_" % index
                     else:
@@ -1819,12 +2597,14 @@ class Commands(SecretYamlObject):
                     folder_prefix = ''
                     if cmd.cwd:
                         folder_prefix = cmd.cwd + "_"
-                    if self.confirm_each_command is False or len(commands) == 1 or ask_yes_no("Shall I run '%s' in folder '%s'" % (cmd, cwd)):
-                        if self.confirm_each_command is False:
+                    if agent_mode or self.confirm_each_command is False or len(commands) == 1 or ask_yes_no("Shall I run '%s' in folder '%s'" % (cmd, cwd)):
+                        if self.confirm_each_command is False or agent_mode:
                             print("------------\nRunning '%s' in folder '%s'" % (cmd, cwd))
                         logfilename = cmd.logfile
                         logfile = None
-                        cmd_to_run = "%s%s" % ("echo Dry run, command is: " if dry_run else "", cmd.get_cmd())
+                        # Quoted whole, or a dry run would still run whatever follows a && or ;
+                        cmd_to_run = ("echo %s" % shlex.quote("Dry run, command is: %s" % cmd.get_cmd())) if dry_run \
+                            else cmd.get_cmd()
                         if cmd.redirect:
                             try:
                                 out = run(cmd_to_run, cwd=cwd)
@@ -1846,7 +2626,7 @@ class Commands(SecretYamlObject):
                                 if not logfilename:
                                     logfilename = "%s.log" % re.sub(r"\W", "_", cmd.get_cmd())
                                 logfile = os.path.join(log_folder, "%s%s%s" % (log_prefix, folder_prefix, logfilename))
-                                if cmd.tee:
+                                if cmd.tee and not agent_mode:
                                     print("Output of command will be printed (logfile=%s)" % logfile)
                                 elif cmd.live:
                                     print("Output will be shown live byte by byte")
@@ -1862,7 +2642,7 @@ class Commands(SecretYamlObject):
                                 additional_env = os.environ.copy()
                                 for k in user_env:
                                     additional_env[k] = user_env[k]
-                            returncode = run_with_log_tail(cmd_to_run, cwd, logfile=logfile, tee=cmd.tee, tail_lines=25,
+                            returncode = run_with_log_tail(cmd_to_run, cwd, logfile=logfile, tee=cmd.tee and not agent_mode, tail_lines=25,
                                                            live=cmd.live, shell=cmd.shell, env=additional_env)
                             elapsed = time.time() - start_time
                             if not returncode == 0:
@@ -1882,6 +2662,7 @@ class Commands(SecretYamlObject):
                                     if elapsed > 30:
                                         print("Command completed in %s seconds" % elapsed)
             if not success:
+                self.failed_index = index
                 print("WARNING: One or more commands failed, you may want to check the logs")
             return success
 
@@ -2063,11 +2844,15 @@ class UserInput(SecretYamlObject):
         correct = False
         while not correct:
             try:
-                result = str(input("%s : " % self.prompt))
+                result = ask_input(self.name, "%s :" % self.prompt)
                 if self.type and self.type == 'int':
                     result = int(result)
                 correct = True
+            except AgentStop:
+                raise
             except Exception as e:
+                if agent_mode:
+                    raise NeedsInput("Incorrect input for `%s`: %s" % (self.name, e), ["`%s`: %s" % (self.name, self.prompt)])
                 print("Incorrect input: %s, try again" % e)
                 continue
             if dict:
@@ -2076,7 +2861,7 @@ class UserInput(SecretYamlObject):
 
 
 def create_ical(todo):
-    if ask_yes_no("Do you want to add a Calendar reminder for the close vote time?"):
+    if agent_mode or ask_yes_no("Do you want to add a Calendar reminder for the close vote time?"):
         c = Calendar()
         e = Event()
         e.name = "Solr Operator %s vote ends" % state.release_version

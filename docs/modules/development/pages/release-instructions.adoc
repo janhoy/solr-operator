@@ -33,7 +33,14 @@ However the tooling has been created to automatically make these changes when ne
 
 == Release Wizard
 
-Run the release wizard from the root of the repo on the branch that you want to make the release from.
+Run the release wizard from the root of the repo, on the release branch `release-X.Y` of the version you release.
+The wizard refuses to run in a checkout that is on any other branch.
+
+A new major or minor version has no release branch yet.
+Start the wizard on `main` (for a minor version after 1.0, on the stable branch `release-X`), and it cuts the release branch as one of its steps.
+From then on it only starts from the release branch: quit, run `git fetch` and `git checkout release-X.Y`, and start it again.
+The branch is checked in the directory you start the wizard from, wherever the script itself is, so a modified copy of the wizard can be started by its path from the release checkout.
+To try out changes to the wizard itself from a feature branch, set `RELEASE_WIZARD_ANY_BRANCH=true`, and use `--dry-run` with a release you are not making.
 
 [source,bash]
 ----
@@ -41,6 +48,33 @@ Run the release wizard from the root of the repo on the branch that you want to 
 ----
 
 Make sure to install all necessary programs and follow all steps.
+
+An AI agent can drive the wizard for you through its subcommands.
+Start it by piping the wizard's `agentic` command into your agent CLI, from the checkout you make the release from:
+
+[source,bash]
+----
+./hack/release/wizard/releaseWizard.py agentic | claude
+----
+
+`agentic` prints the instructions for the agent and the current release status, and these become the agent's first prompt.
+As you run that first command yourself, it runs in the right checkout before the agent does anything.
+
+That makes a real release.
+For a dry run, where every command is echoed instead of run, pipe `agentic --dry-run` instead.
+This works halfway through a release too, e.g. to try out a step before running it for real, and the next session started with plain `agentic` is a real one again.
+
+If your agent CLI does not take its first prompt from standard input, give it the command as its first prompt instead, and tell it not to change directory:
+
+[source,bash]
+----
+claude "Without changing directory, run ./hack/release/wizard/releaseWizard.py agentic"        # Claude Code
+codex "Without changing directory, run ./hack/release/wizard/releaseWizard.py agentic"         # OpenAI Codex CLI
+gemini "Without changing directory, run ./hack/release/wizard/releaseWizard.py agentic"        # Gemini CLI
+copilot -i "Without changing directory, run ./hack/release/wizard/releaseWizard.py agentic"    # GitHub Copilot CLI
+agent "Without changing directory, run ./hack/release/wizard/releaseWizard.py agentic"         # Cursor CLI
+----
+
 If there is any confusion, it is best to reach out on slack or the mailing lists before continuing.
 
 === Docker images

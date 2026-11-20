@@ -181,8 +181,8 @@ def attemptDownload(urlString, fileName):
 
 version_prop_re = re.compile(r'Version\s*=\s*([\'"])(.*)\1')
 def find_current_version():
-  script_path = os.path.dirname(os.path.realpath(__file__))
-  top_level_dir = os.path.join(os.path.abspath("%s/" % script_path), os.path.pardir, os.path.pardir, os.path.pardir)
+  # The checkout the wizard is started from, which may hold a different copy of the wizard than this one
+  top_level_dir = run('git rev-parse --show-toplevel').strip()
   return version_prop_re.search(open('%s/version/version.go' % top_level_dir).read()).group(2).strip()
 
 if __name__ == '__main__':

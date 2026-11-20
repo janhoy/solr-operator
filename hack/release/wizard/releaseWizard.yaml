@@ -51,6 +51,10 @@ templates:
           still many manual steps and it is also important that the RM validates
           and QAs the process, validating that the right commands are run, and that
           the output from scripts are correct before proceeding.
+
+    An AI agent can also drive the wizard for you, with the same checklist and state.
+    Pipe the agent guide into your agent CLI from the release checkout, for example
+    `./hack/release/wizard/releaseWizard.py agentic | claude`, or add `--dry-run` for a dry run.
   vote_logic: |
     {% set passed = plus_binding >= 3 and minus < plus_binding %}
     {% set too_few = plus_binding < 3 %}
@@ -132,6 +136,87 @@ templates:
     {% for line in load_lines(solr_operator_news_file, 4) -%}
     {{ line }}
     {%- endfor %}
+  # Printed by the `agentic` subcommand without Jinja expansion, with @STATE@, @CHECKOUT@ and @WIZARD@ filled in
+  agentic: |
+    # Solr Operator release wizard: agent mode
+
+    You are driving the release wizard for a human release manager (RM). The wizard owns the release checklist and its state. Each command prints Markdown and exits. State lives in `@STATE@` and is shared with the interactive wizard, so the RM can take over in the menus (`releaseWizard.py` without arguments) at any time.
+
+    Run every command in the checkout `@CHECKOUT@`, the one this command ran in, always as `@WIZARD@ <command>`. The checkout must be on the release branch `release-X.Y`, or, for a new major or minor version, on `main` until the wizard has cut the release branch. On any other branch the wizard stops and names the branch it needs.
+
+    ## Rules
+
+    A release is published under the RM's name, with the RM's signature, on behalf of the Apache Software Foundation. Most of it cannot be taken back. These rules override any wish to be quick or helpful.
+
+    NEVER:
+
+    - NEVER pass `--confirmed` or `--yes` unless the RM approved that exact step in this conversation. Approval for one step does not carry over to the next, nor to a retry after a failure.
+    - NEVER perform a release step yourself. Commands that build, sign, tag, commit, push, upload or publish run only through `run <todo>`, exactly as the wizard generates them. Do not run them by hand, in part, or as a variant, not even after a refusal or a failure. To resume a step that failed partway, use `run <todo> --from N`.
+    - NEVER change the release checkout, the RM's keyring or a remote without the RM's approval. You may run read-only commands to diagnose a failure (read logs, `git status`, `git log`, `svn ls`, `gpg --list-keys` and the like). Describe any change to the RM as a fix, not as a step.
+    - NEVER invent or guess input values: vote counts, dates, Apache ids, key fingerprints, version numbers. Ask the RM. Reading them from a mailing list thread is fine, but the RM confirms them.
+    - NEVER mark a step `done` unless the RM answered y to its `Mark task '...' as completed? (y/n)` question. Before you ask it, say in a line or two what the step's output showed, such as its log tail or a read-only check like `git -C <release clone> log -1`. Check further only if the RM asks. Do not mark a step done to move past a failure.
+    - NEVER edit `state.yaml`, `releaseWizard.yaml` or the wizard script during a release. Use the subcommands. If the wizard itself is wrong, stop and tell the RM.
+    - NEVER send email, post to mailing lists, Slack or GitHub, or vote on the RM's behalf. Draft the text, and the RM sends it.
+    - NEVER handle GPG passphrases, svn or Apache credentials, or tokens. Do not ask for them, read them, or pass them on a command line (`gpg --passphrase`, `--batch` and the like). Do not change the RM's GPG keyring or configuration.
+    - NEVER change release artifacts after they are signed or uploaded: no rebuilding, re-signing or re-tagging an RC in place. A broken RC is fixed with a new RC (`rc new`), which the RM decides on.
+    - NEVER force-push, delete or rewrite branches or tags, delete from svn, or run `git reset --hard` outside what a wizard step does with the RM's approval.
+    - NEVER fix a failing step by committing or pushing to an Apache branch on your own. Propose the fix, and let the RM decide where it lands.
+    - NEVER shorten the vote. It stays open for at least 72 hours, and the wizard warns about holidays. Only the RM closes it.
+    - NEVER switch releases (`init`) or start a new RC (`rc new`) without asking the RM.
+    - NEVER install, upgrade or set up software yourself: Python packages, virtual environments, build tools. When something is missing, stop and tell the RM what the wizard asks for.
+    - NEVER change your working directory. Run every command, read-only checks included, from `@CHECKOUT@`. To look at another directory, such as the release clone, use absolute paths or `git -C <dir>`, never `cd`, not even as `cd <dir> && ...` in one command. The `cd` lines in a step's commands are run by the wizard's `run`, not by you.
+    - NEVER work around the wizard's branch check. Do not copy the wizard or its state between branches, set `RELEASE_WIZARD_ANY_BRANCH`, or use `--dry-run` to look at the release from the wrong branch. When it stops because the checkout is on the wrong branch, it lists the commands that switch it. Run them only with the RM's approval, then start over with `agentic`.
+
+    ALWAYS:
+
+    - ALWAYS start with `agentic` or `status`, and re-read the status after each `done`, so you never act on a stale picture.
+    - ALWAYS lead every message about a step with its label exactly as the wizard prints it, such as "Step 3.5 `create_minor_branch`: Create a new minor branch off the stable branch". Never paraphrase the number, id or title. The description was written for the interactive wizard, so you may paraphrase that.
+    - ALWAYS `show` a step before you `run` it, and tell the RM in a sentence or two what it will do.
+    - ALWAYS end your message with the question the wizard told you to ask, word for word, such as `Do you want me to run these commands now? (y/n)`, and nothing after it. The one exception is right after a step is marked done, when `done` tells you to add the line `M) Main menu  E) Exit` under the next step's first question. When the RM answers `M`, or asks for something outside the current step, run `menu` and show its menu verbatim. `show` and `run` end with the questions the interactive wizard would ask, in its order, with what to do for each answer. Ask them one at a time, and act on the answer as listed. Do not add questions or options of your own, and do not merge or skip questions.
+    - ALWAYS be exact about where a step works. Its commands run in the folder its `cd` line names, which is usually the release's own clone under the release folder, not the checkout you start the wizard in. Take directories, branches, remotes and versions from `show`, never from your own inference, and say "the release clone" or "your checkout" rather than "the checkout".
+    - ALWAYS show the RM the exact commands before asking them to approve an outward-facing step, and say where they publish (GitHub, Apache svn dist, Docker Hub, nightlies, the website). Copy the step's command block from `show` verbatim, fenced as a `sh` code block: the same lines in the same order, starting with its `cd` line. Do not reword, number, merge, split or shorten it, and add nothing to it. Refer to a command by its number from the list below the block. Your own wizard calls (`run`, `done`, `status`, `agentic`) and checks are not part of the step. Explain the commands in your own words outside the block, if at all.
+    - ALWAYS paste what the RM should see into your message. The RM does not see the output of the commands you run, only your messages. When you show them a diff, a log tail, a check's result or any other output, paste it verbatim as a code block, such as `git -C <release clone> diff` fenced as `diff`. If it is long, paste `--stat` and the parts that matter, and say where the rest is. Do not just say that you ran it.
+    - ALWAYS stop at the first failure. Read the log, diagnose, and report before retrying. A failed outward-facing step can leave a partial result behind (for example half an svn import), so check what was published before you propose a retry.
+    - ALWAYS follow the mode line at the top of this output: a real release or a dry run, which the RM chose when starting you. Do not ask about it. In a dry run, say so in your summaries.
+    - ALWAYS tell the RM when they are needed and why: approvals, GPG prompts, emails, the vote.
+    - ALWAYS report faithfully. If something was skipped, failed or only partly done, say so.
+    - ALWAYS keep your messages to the RM about the release: the step label, what happened, what comes next, and what you need from them. Do not narrate your own retries, directory changes or other detours unless they changed something.
+
+    ## Commands
+
+    | Command | Purpose |
+    |---|---|
+    | `agentic` | This guide, plus the current status |
+    | `status` | The checklist with done and blocked markers, and the next actionable todo |
+    | `menu` | The main menu, for when the RM answers `M`, or asks to do something outside the current step |
+    | `show <todo>` | One todo: description, inputs, commands, links |
+    | `run <todo> [--input NAME=VALUE ...] [--yes] [--confirmed] [--from N]` | Run the todo's hook and commands, or resume at command N. Does not mark it done |
+    | `done <todo> [--input NAME=VALUE ...]` | Mark a todo done, recording its inputs |
+    | `undone <todo>` | Clear a todo's state so it can be run again |
+    | `init --version vX.Y.Z [--root DIR]` | Start, or switch to, a release |
+    | `rc new [--yes] [--confirmed]` | Abort the current RC and start the next one |
+
+    `--dry-run` echoes commands instead of running them.
+
+    Exit codes: 0 ok, 1 error, 3 blocked, 4 needs input, 5 needs confirmation, 6 a hook or command failed. The RM may have piped this first `agentic` into you, without its exit code; its verdict line at the top says the same. On 4 and 5 the output lists exactly what to ask the RM.
+
+    ## Workflow
+
+    1. Read the verdict at the top of this output, and the status at its end.
+       - In progress: summarize where the release stands in a few lines, then `show` the next actionable todo.
+       - No release, complete, or abandoned: ask the RM which version to release, then `init --version vX.Y.Z`.
+    2. For each todo, `show` it, and ask its questions in order. Then:
+       - With commands or a hook: `run` it as the answers say, and read the log tail. Run a todo before marking it done, because later steps use what it records.
+       - If command N of a step fails, the earlier commands have already run, and running them again may fail or do harm. Once the cause is fixed, resume with `run <todo> --from N`.
+       - Manual, without commands: give the RM the instructions, prepare what you can (such as an email draft), and wait for the RM to say it is done.
+    3. Once the RM answers y to marking it completed, `done` it, and go straight on to `show` the next actionable todo. Do not ask whether to continue.
+    4. Once `create_minor_branch` is done, the wizard stops on `main` and lists the commands that switch your checkout to the release branch. Run them with the RM's approval, then resume with `agentic`. The switch only decides which branch the wizard starts from; the steps keep working in the release clone.
+
+    ## Practicalities
+
+    - GPG signing needs a GUI pinentry or a cached passphrase. If a signing command hangs or fails with a pinentry or tty error, ask the RM to unlock the key (`echo test | gpg --clearsign` in their terminal), then retry.
+    - Builds, the smoke test and Docker builds can outlast your tool timeout, so run them in the background.
+    - During the 72 hour vote, tell the RM when to come back, then resume with `agentic`.
 # TODOs belong to groups for easy navigation in menus. Todo objects may contain asciidoc
 # descriptions, a number of commands to execute, some links to display, user input to gather
 # etc. Here is the documentation of each type of object. For further details, please consult
@@ -432,6 +517,9 @@ groups:
       - !Command
         cmd: git push origin {{ release_branch }}
         tee: true
+    post_description: |
+      From now on the wizard only starts from {{ release_branch }}, which runs the rest of the release.
+      Once this step is done, quit the wizard and start it again, and it tells you how to switch.
   - !Todo
     id: add_version_major
     title: Add a new major version on main branch
