@@ -2581,7 +2581,7 @@ class Commands(SecretYamlObject):
                 log_folder = self.logs_prefix if len(commands) > 1 else None
                 for cmd in commands:
                     index += 1
-                    if index < start:
+                    if index < start and not cmd.always:
                         continue
                     if end and index > end:
                         break
@@ -2721,8 +2721,11 @@ class Command(SecretYamlObject):
     yaml_tag = u'!Command'
     hidden_fields = ['todo_id']
     def __init__(self, cmd, cwd=None, stdout=None, logfile=None, tee=None, live=None, comment=None, vars=None,
-                 todo_id=None, should_fail=None, redirect=None, redirect_append=None, shell=None, env=None):
+                 todo_id=None, should_fail=None, redirect=None, redirect_append=None, shell=None, env=None,
+                 always=None):
         self.cmd = cmd
+        # Runs even when resuming with --from past it, such as unlocking the GPG key
+        self.always = always
         self.cwd = cwd
         self.comment = comment
         self.logfile = logfile

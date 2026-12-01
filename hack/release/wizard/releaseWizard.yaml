@@ -809,8 +809,8 @@ groups:
       This final commit ID is integral to the release, so it's ABSOLUTELY NECESSARY to make sure that no commits are pushed to the release branch "{{ release_branch }}"
       until the Release Candidate either succeeds or fails.
 
-      You will need to enter your GPG Key Passphrase multiple times, so be ready for that.
-      This includes a prompt that will likely not spinup a separate window.
+      The first command unlocks your GPG key, so that gpg-agent caches the passphrase for the signing later in this step.
+      Signing the helm chart still asks for the passphrase once more, in the terminal rather than in a separate window.
       If the script pauses for a long time and has a key in the prompt, please enter your passphrase.
     depends:
       - run_tests
@@ -833,6 +833,13 @@ groups:
         In this step we will build the RC artifacts.
       confirm_each_command: false
       commands:
+      - !Command
+        cmd: echo "Unlock" | gpg --local-user "{{ gpg_key | default('<gpg_key_id>', True) }}" --clearsign >/dev/null
+        comment: "Unlock your GPG key, so that gpg-agent caches the passphrase for the signing below."
+        logfile: unlock_gpg_key.log
+        shell: true
+        always: true
+        tee: true
       - !Command
         cmd: git checkout {{ release_branch }}
         tee: true
